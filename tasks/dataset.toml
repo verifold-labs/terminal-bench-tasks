@@ -1,0 +1,10 @@
+# Harbor dataset manifest. The [metadata.harbor.lint] settings match upstream Terminal-Bench's tasks/dataset.toml.
+
+[dataset]
+name = "verifold-labs/terminal-bench-tasks"
+description = ""
+keywords = []
+
+[metadata.harbor.lint]
+rules = [ "../scripts/lint/rules",]
+extend-select = [ "unpinned-image",]

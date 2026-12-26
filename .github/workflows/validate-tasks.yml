@@ -1,0 +1,113 @@
+name: Validate tasks
+
+# For each task: the oracle (solution/solve.sh) must score exactly 1 and the
+# nop agent (does nothing) must score exactly 0, as in upstream's /validate.
+# Runs locally with Harbor's Docker backend on GitHub-hosted runners: no GPUs,
+# and runner CPU/memory caps apply.
+#
+# Pull requests and pushes to main check only the task folders they change.
+# "Run workflow" (workflow_dispatch) checks every task.
+
+on:
+  pull_request:
+    paths: ["tasks/**"]
+  push:
+    branches: [main]
+    paths: ["tasks/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-tasks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: Find tasks
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.list.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: List tasks to check
+        id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          all_tasks() { find tasks -mindepth 2 -maxdepth 2 -name task.toml -printf '%h\n'; }
+          changed() { git diff --name-only "$1" -- tasks/ | awk -F/ 'NF > 2 { print "tasks/" $2 }'; }
+
+          case "$EVENT" in
+            pull_request) dirs=$(changed "$PR_BASE...$PR_HEAD") ;;
+            push)
+              if [[ "$PUSH_BEFORE" =~ ^0+$ ]] || ! dirs=$(changed "$PUSH_BEFORE..$PUSH_AFTER"); then
+                dirs=$(all_tasks)
+              fi ;;
+            *) dirs=$(all_tasks) ;;
+          esac
+
+          # Keep folders that still exist as tasks (skip deletions) and have plain names.
+          tasks=$(printf '%s\n' $dirs | sort -u | while read -r d; do
+            if [[ "$d" =~ ^tasks/[A-Za-z0-9._-]+$ && -f "$d/task.toml" ]]; then echo "$d"; fi
+          done | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')
+          echo "Tasks to check: $tasks"
+          echo "tasks=$tasks" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: ${{ matrix.task }}
+    needs: detect
+    if: needs.detect.outputs.tasks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.detect.outputs.tasks) }}
+    env:
+      TASK: ${{ matrix.task }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: astral-sh/setup-uv@v10.2.0
+
+      - name: Install Harbor
+        run: |
+          uv tool install "harbor==$(< .github/harbor-version)"
+          uv tool dir --bin >> "$GITHUB_PATH"
+
+      - name: Oracle must pass (reward 1)
+        run: |
+          echo "### $TASK" >> "$GITHUB_STEP_SUMMARY"
+          harbor run --path "$TASK" --agent oracle --env docker --n-attempts 1 \
+            --jobs-dir jobs --job-name oracle --yes \
+            || echo "::warning::harbor run exited $? for oracle"
+          python3 scripts/ci/check_rewards.py jobs/oracle --agent oracle --expect 1
+
+      - name: Nop must fail (reward 0)
+        if: ${{ !cancelled() }}
+        run: |
+          harbor run --path "$TASK" --agent nop --env docker --n-attempts 1 \
+            --jobs-dir jobs --job-name nop --yes \
+            || echo "::warning::harbor run exited $? for nop"
+          python3 scripts/ci/check_rewards.py jobs/nop --agent nop --expect 0
+
+      - name: Name the results artifact
+        if: ${{ !cancelled() }}
+        run: echo "ARTIFACT=harbor-jobs-${TASK#tasks/}" >> "$GITHUB_ENV"
+
+      - name: Upload Harbor job logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: jobs/
+          if-no-files-found: ignore
